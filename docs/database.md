@@ -29,6 +29,7 @@
 - [Read and write connections](#read-and-write-connections)
     - [Preventing stale reads across requests](#preventing-stale-database-reads)
 - [Listening for queries](#query-diagnostics)
+- [Monitoring your databases](#monitoring-your-databases)
 - [Native SQLx access](#native-sqlx-access)
 - [Testing](#testing)
 
@@ -1077,6 +1078,40 @@ use laravel::time::ToSpan;
 ```
 
 The listener receives a `QueryInfo` for every successful query across all connections, including the begins, commits, rollbacks, and savepoints of [transactions](#transactions), exposing `connection`, `sql`, `elapsed`, `location`, and `bindings`. Each entry in `query.bindings` provides the parameter's Rust `type_name` while leaving `value` as `None` by default so passwords and tokens stay out of your logs.
+
+<a name="monitoring-your-databases"></a>
+## Monitoring your databases
+
+The `db:monitor` command shows how many connections each database server has open, so you can hear about a database running out of connections before it starts refusing them. Pass the connections to check, separated by commas, and the number of open connections that should raise an alert:
+
+```shell
+laravel db:monitor --databases=default,reporting --max=100
+```
+
+Without `--databases`, the command checks the default connection. For each database with at least `--max` open connections, it dispatches a `laravel::db::events::DatabaseBusy` event. SQLite has no server, so the command lists SQLite connections without a count and never raises an alert for them.
+
+Running the command alone doesn't notify anyone. Schedule it to run every minute:
+
+```rust
+schedule.command("db:monitor --databases=default,reporting --max=100").every_minute();
+```
+
+Then listen for `DatabaseBusy` in `src/app.rs` to notify you or your team:
+
+```rust
+use laravel::db::events::DatabaseBusy;
+use laravel::event::Event;
+
+.with_events(|events, _| {
+    events.listen(|event: Event<DatabaseBusy>| async move {
+        tracing::warn!(
+            connection = %event.connection,
+            open_connections = event.open_connections,
+            "A database is running out of connections",
+        );
+    });
+})
+```
 
 <a name="native-sqlx-access"></a>
 ## Native SQLx access

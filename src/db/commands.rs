@@ -7,6 +7,7 @@ use comfy_table::Cell;
 use regex::Regex;
 
 use super::Migrations;
+use super::events::DatabaseBusy;
 use super::migrations::Migrator;
 use super::migrations::database::drop_all;
 use super::migrations::schema_dump::{self, SchemaDumps, SchemaFile};
@@ -15,8 +16,8 @@ use crate::Result;
 use crate::console::theme::Tone;
 use crate::console::{Commands, Console, clap};
 use crate::container::Inject;
-use crate::db::DatabaseManager;
 use crate::db::seeders::Seeders;
+use crate::db::{AnyConnection, DatabaseManager, Driver};
 use crate::str::Str;
 
 pub(crate) fn register(commands: &mut Commands) {
@@ -25,7 +26,8 @@ pub(crate) fn register(commands: &mut Commands) {
         .add::<Migrate>()
         .add::<Fresh>()
         .add::<Status>()
-        .add::<Dump>();
+        .add::<Dump>()
+        .add::<Monitor>();
 }
 
 /// Create a migration.
@@ -400,6 +402,87 @@ impl Dump {
         }
         Ok(())
     }
+}
+
+/// Monitor the number of open connections on databases.
+#[derive(clap::Parser)]
+#[command(name = "db:monitor")]
+struct Monitor {
+    /// The connections to monitor, as `default,reporting`, instead of the default connection.
+    #[arg(long, value_delimiter = ',', value_name = "CONNECTIONS")]
+    databases: Vec<String>,
+    /// Dispatch `DatabaseBusy` for each database with at least this many open connections.
+    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u64).range(1..))]
+    max: Option<u64>,
+}
+
+#[crate::console::command]
+impl Monitor {
+    async fn handle(self, manager: Inject<DatabaseManager>, console: &mut Console) -> Result<()> {
+        let names: Vec<Option<&str>> = if self.databases.is_empty() {
+            vec![None]
+        } else {
+            self.databases
+                .iter()
+                .map(|name| Some(name.as_str()).filter(|name| !name.is_empty()))
+                .collect()
+        };
+        let mut databases = Vec::with_capacity(names.len());
+        for name in names {
+            let connection = connection(&manager, name)?;
+            let open = open_connections(&connection).await?;
+            databases.push((connection.name().to_owned(), open));
+        }
+        let busy = |open: u64| self.max.is_some_and(|max| open >= max);
+
+        let colors = console.stdout_colors();
+        console.listing(
+            vec!["Connection", "Open connections", "Status"],
+            databases.iter().map(|(name, open)| {
+                let status = match *open {
+                    Some(open) if busy(open) => Cell::new("busy").fg(Tone::Warning.table(colors)),
+                    Some(_) => Cell::new("ok").fg(Tone::Success.table(colors)),
+                    None => Cell::new(""),
+                };
+                vec![
+                    Cell::new(name),
+                    Cell::new(open.map_or(String::new(), |open| open.to_string())),
+                    status,
+                ]
+            }),
+        );
+
+        for (connection, open) in databases {
+            if let Some(open_connections) = open.filter(|&open| busy(open)) {
+                crate::event::dispatch(DatabaseBusy {
+                    connection,
+                    open_connections,
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many connections the connection's database server has open. SQLite has no server, so it has
+/// no count.
+async fn open_connections(connection: &AnyConnection) -> Result<Option<u64>> {
+    let sql = match connection.driver() {
+        Driver::Postgres => "select count(*) from pg_stat_activity",
+        Driver::MySql => {
+            "select cast(variable_value as signed) from performance_schema.session_status \
+             where variable_name = 'threads_connected'"
+        }
+        Driver::MariaDb => {
+            "select cast(variable_value as signed) from information_schema.global_status \
+             where variable_name = 'THREADS_CONNECTED'"
+        }
+        Driver::Sqlite => return Ok(None),
+    };
+    let open = connection.query(sql).scalar::<i64>().await?;
+
+    Ok(open.and_then(|open| u64::try_from(open).ok()))
 }
 
 /// Delete the migrations that `migrations!` compiles from the directory, its top-level `.rs`

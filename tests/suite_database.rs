@@ -9,6 +9,8 @@ mod database_joining;
 #[cfg(feature = "database-sqlite")]
 mod database_management;
 #[cfg(feature = "database-sqlite")]
+mod database_monitor;
+#[cfg(feature = "database-sqlite")]
 mod database_neutral;
 #[cfg(feature = "database-sqlite")]
 mod database_options;
